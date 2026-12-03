@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#101c30">
+    <meta name="description" content="拉密回合計時器，可自訂時間與玩家順序。">
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="./styles.css">
+    <script src="./app.js" defer></script>
+    <title>拉密計時</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand"><span class="brand-mark" aria-hidden="true"></span>拉密計時</div>
+        <div class="toolbar">
+          <button type="button" id="sound" class="tool-button" aria-label="倒數音效" aria-pressed="true">
+            <i class="icon icon-sound" aria-hidden="true"></i><span id="sound-label">音效開啟</span>
+          </button>
+          <button type="button" id="fullscreen" class="tool-button" aria-label="全螢幕" aria-pressed="false">
+            <i class="icon icon-expand" aria-hidden="true"></i><span id="fullscreen-label">全螢幕</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <h1>回合倒數</h1>
+
+      <div class="layout">
+        <section class="clock-card" data-phase="ready" aria-label="倒數計時">
+          <div class="clock-content">
+            <div class="clock-top">
+              <span class="status"><i aria-hidden="true"></i><span id="status" role="status">準備就緒</span></span>
+              <span class="position" id="position"></span>
+            </div>
+
+            <div class="performer" id="performer" aria-live="polite">
+              <div class="performer-label">目前玩家</div>
+              <div class="performer-name" id="performer-name"></div>
+            </div>
+
+            <div class="clock-readout" id="readout" role="timer" aria-label="剩餘時間">
+              <span class="tile-group" id="minutes-display"></span><span class="clock-colon">:</span><span class="tile-group" id="seconds-display"></span>
+            </div>
+
+            <div class="progress" aria-hidden="true"><div id="progress-bar"></div></div>
+          </div>
+
+          <div class="clock-actions">
+            <div class="tap-hint" id="tap-hint">點一下畫面即可開始</div>
+            <button type="button" class="tool-button presentation-exit" id="presentation-exit" aria-label="離開全螢幕"><i class="icon icon-expand" aria-hidden="true"></i></button>
+            <button type="button" class="primary-button" id="advance"><i class="icon icon-play" aria-hidden="true"></i><span>開始計時</span></button>
+          </div>
+        </section>
+
+        <section class="settings panel" aria-labelledby="settings-title">
+          <h2 id="settings-title"><i class="icon icon-watch" aria-hidden="true"></i>時間設定</h2>
+          <form id="duration-form" class="duration-form">
+            <label class="time-input"><input id="minutes" name="minutes" type="number" inputmode="numeric" min="0" max="999" step="1" required aria-label="分鐘"><span>分</span></label>
+            <label class="time-input"><input id="seconds" name="seconds" type="number" inputmode="numeric" min="0" max="59" step="1" required aria-label="秒鐘"><span>秒</span></label>
+            <button class="secondary-button" type="submit">套用</button>
+          </form>
+          <p class="settings-feedback" id="settings-feedback" role="status" hidden></p>
+        </section>
+
+        <section class="roster panel" id="roster" aria-labelledby="roster-title">
+          <div class="roster-header">
+            <h2 id="roster-title"><i class="icon icon-list" aria-hidden="true"></i>玩家名單</h2>
+            <span class="roster-count" id="roster-count"></span>
+          </div>
+          <ol class="roster-list" id="roster-list"></ol>
+          <p class="roster-empty" id="roster-empty" hidden>名單目前是空的</p>
+          <form id="add-form" class="add-form">
+            <input id="new-name" name="name" type="text" maxlength="48" placeholder="輸入玩家姓名" aria-label="玩家姓名" autocomplete="off" required>
+            <button class="secondary-button add-button" type="submit"><i class="icon icon-plus" aria-hidden="true"></i>新增</button>
+          </form>
+          <div class="visually-hidden" id="roster-announcement" role="status"></div>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>
