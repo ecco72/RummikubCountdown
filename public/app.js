@@ -1,6 +1,8 @@
 const storageKey = 'relay-countdown-settings-v1';
 const maxDuration = 999 * 60 + 59;
 const repeatGuardMs = 750;
+const seatCount = 4;
+const timerNames = { turn: '回合', take: '拿牌', sort: '理牌' };
 const get = (id) => document.getElementById(id);
 
 const clock = document.querySelector('.clock-card');
@@ -10,8 +12,11 @@ const minutesDisplay = get('minutes-display');
 const secondsDisplay = get('seconds-display');
 const progressBar = get('progress-bar');
 const rosterList = get('roster-list');
+const lineupList = get('lineup-list');
+const roster = get('roster');
 const rosterAnnouncement = get('roster-announcement');
 const durationForm = get('duration-form');
+const durationMode = get('duration-mode');
 const minutesInput = get('minutes');
 const secondsInput = get('seconds');
 const settingsFeedback = get('settings-feedback');
@@ -20,14 +25,18 @@ const newName = get('new-name');
 const soundButton = get('sound');
 const fullscreenButton = get('fullscreen');
 const stopAlarmButton = get('stop-alarm');
+const pauseButton = get('pause');
 
 const settings = loadSettings();
 let currentId = null;
+let turnStarted = false;
 let phase = 'ready';
+let timerMode = 'turn';
 let lastAdvanceAt = -Infinity;
 let feedbackTimeout;
-let roundDuration = settings.duration * 1000;
+let roundDuration = settings.durations.turn * 1000;
 let deadline = 0;
+let pausedRemaining = 0;
 let timerInterval;
 let displayedSeconds;
 let audioContext;
@@ -36,32 +45,35 @@ let alarmSource;
 let editingId = null;
 let drag = null;
 
-function loadSettings() {
-  const defaults = {
-    duration: 60,
-    sound: true,
-    people: Array.from({ length: 4 }, (_, index) => ({ id: `sample-${index}`, name: `玩家 ${index + 1}` })),
-  };
+function validDuration(value) {
+  return Number.isInteger(value) && value >= 1 && value <= maxDuration;
+}
 
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey));
-    if (!saved || typeof saved !== 'object') return defaults;
-    if (Number.isInteger(saved.duration) && saved.duration >= 1 && saved.duration <= maxDuration) {
-      defaults.duration = saved.duration;
-    }
-    if (typeof saved.sound === 'boolean') defaults.sound = saved.sound;
-    if (Array.isArray(saved.people)) {
-      const ids = new Set();
-      defaults.people = saved.people.filter((person) => {
-        if (typeof person?.id !== 'string' || typeof person.name !== 'string' || !person.name.trim() || ids.has(person.id)) return false;
-        ids.add(person.id);
-        return true;
-      });
-    }
-  } catch {
-    // The timer still works when browser storage is unavailable.
-  }
-  return defaults;
+function loadSettings() {
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(storageKey)); } catch { /* Browser storage is optional. */ }
+  const previousDuration = validDuration(saved?.duration) ? saved.duration : 60;
+  const durations = Object.fromEntries(Object.keys(timerNames).map((mode) => {
+    const value = saved?.durations?.[mode];
+    return [mode, validDuration(value) ? value : previousDuration];
+  }));
+
+  const ids = new Set();
+  const people = Array.isArray(saved?.people) ? saved.people.filter((person) => {
+    if (typeof person?.id !== 'string' || typeof person.name !== 'string' || !person.name.trim() || ids.has(person.id)) return false;
+    ids.add(person.id);
+    return true;
+  }) : Array.from({ length: seatCount }, (_, index) => ({ id: `sample-${index}`, name: `玩家 ${index + 1}` }));
+
+  const usedSeats = new Set();
+  const seats = Array.from({ length: seatCount }, (_, index) => {
+    if (!Array.isArray(saved?.seats)) return people[index]?.id ?? null;
+    const id = saved.seats[index];
+    if (!people.some((person) => person.id === id) || usedSeats.has(id)) return null;
+    usedSeats.add(id);
+    return id;
+  });
+  return { durations, people, seats, sound: typeof saved?.sound === 'boolean' ? saved.sound : true };
 }
 
 function saveSettings() {
@@ -72,19 +84,21 @@ function saveSettings() {
   }
 }
 
-function currentIndex() {
-  if (phase === 'ready') return settings.people.length ? 0 : -1;
-  return settings.people.findIndex((person) => person.id === currentId);
+function lineup() {
+  return settings.seats.filter((id) => id !== null);
 }
 
 function updateCurrentPerson() {
-  const index = currentIndex();
-  const person = settings.people[index];
-  get('performer').hidden = !person;
+  const players = lineup();
+  const index = Math.max(0, players.indexOf(currentId));
+  const person = settings.people.find(({ id }) => id === players[index]);
+  get('performer').hidden = !person && timerMode === 'turn';
+  get('performer-label').textContent = timerMode === 'turn' ? '目前玩家' : `${timerNames[timerMode]}倒數`;
+  get('performer-name').hidden = !person;
   get('performer-name').textContent = person?.name ?? '';
-  get('position').textContent = person ? `第 ${index + 1} / ${settings.people.length} 位` : '';
-  for (const row of rosterList.children) {
-    const current = row.dataset.id === person?.id;
+  get('position').textContent = person ? `第 ${index + 1} / ${players.length} 位` : '';
+  for (const row of lineupList.children) {
+    const current = Boolean(person && row.dataset.id === person.id);
     row.classList.toggle('current', current);
     if (current) row.setAttribute('aria-current', 'true');
     else row.removeAttribute('aria-current');
@@ -96,19 +110,20 @@ function inPresentation() {
 }
 
 function updateClockActions() {
-  const ready = phase === 'ready';
-  const hasPeople = settings.people.length > 0;
-  const action = ready ? '開始計時' : hasPeople ? '重置並切換下一位' : '重新計時';
+  const hasPeople = settings.seats.some(Boolean);
+  const action = !turnStarted ? '開始回合' : hasPeople ? '重置並切換下一位' : '重新計時';
   advanceButton.setAttribute('aria-label', action);
-  const hint = ready ? '開始' : hasPeople ? '換下一位' : '重新計時';
+  const hint = !turnStarted ? '開始回合' : hasPeople ? '換下一位' : '重新計時';
   get('tap-hint').textContent = `點${inPresentation() ? '畫面' : '倒數區'}${hint}`;
+  pauseButton.disabled = phase === 'ready' || phase === 'finished';
+  pauseButton.textContent = phase === 'paused' ? '繼續' : '暫停';
 }
 
 function setPhase(nextPhase) {
   if (clock.dataset.phase === nextPhase && phase === nextPhase) return;
   phase = nextPhase;
   clock.dataset.phase = nextPhase;
-  get('status').textContent = { ready: '準備就緒', running: '計時中', final: '最後三秒', finished: '時間到' }[nextPhase];
+  get('status').textContent = { ready: '準備就緒', running: '計時中', final: '最後三秒', paused: '已暫停', finished: '時間到' }[nextPhase];
   updateClockActions();
 }
 
@@ -157,26 +172,50 @@ function advance() {
   if (now - lastAdvanceAt < repeatGuardMs) return;
   lastAdvanceAt = now;
 
+  const players = lineup();
+  const firstRound = !turnStarted;
+  const previousId = currentId;
+  const nextIndex = players.length ? (players.indexOf(currentId) + 1) % players.length : 0;
+  currentId = players[nextIndex] ?? null;
+  turnStarted = true;
+  startCountdown('turn', firstRound ? '已開始' : currentId !== previousId ? '已切換' : '已重置');
+}
+
+function startCountdown(mode, feedback = '已開始') {
   stopAlarm();
   prepareAudio();
-  const firstRound = phase === 'ready';
-  const previousId = currentId;
-  const nextIndex = firstRound ? 0 : (currentIndex() + 1) % Math.max(1, settings.people.length);
-  currentId = settings.people[nextIndex]?.id ?? null;
+  timerMode = mode;
   clearInterval(timerInterval);
   settingsFeedback.hidden = true;
   setPhase('running');
+  updateClockActions();
   updateCurrentPerson();
-  roundDuration = settings.duration * 1000;
+  roundDuration = settings.durations[mode] * 1000;
   deadline = performance.now() + roundDuration;
   displayedSeconds = undefined;
   tick();
   timerInterval = setInterval(tick, 40);
 
-  get('round-feedback').textContent = firstRound ? '已開始' : currentId !== previousId ? '已切換' : '已重置';
+  get('round-feedback').textContent = feedback;
   clock.classList.add('is-confirmed');
   clearTimeout(feedbackTimeout);
   feedbackTimeout = setTimeout(() => clock.classList.remove('is-confirmed'), repeatGuardMs);
+}
+
+function togglePause() {
+  if (phase === 'paused') {
+    prepareAudio();
+    deadline = performance.now() + pausedRemaining;
+    setPhase('running');
+    tick();
+    timerInterval = setInterval(tick, 40);
+  } else if (phase === 'running' || phase === 'final') {
+    pausedRemaining = Math.max(0, deadline - performance.now());
+    if (!pausedRemaining) { tick(); return; }
+    clearInterval(timerInterval);
+    renderTime(Math.ceil(pausedRemaining / 1000), pausedRemaining / roundDuration);
+    setPhase('paused');
+  }
 }
 
 function prepareAudio() {
@@ -246,10 +285,17 @@ function updateSoundButton() {
   get('sound-label').textContent = settings.sound ? '音效開啟' : '音效關閉';
 }
 
+function loadDurationInputs() {
+  const duration = settings.durations[durationMode.value];
+  minutesInput.value = Math.floor(duration / 60);
+  secondsInput.value = duration % 60;
+  settingsFeedback.hidden = true;
+}
+
 function applyDuration(event) {
   event.preventDefault();
   const duration = minutesInput.valueAsNumber * 60 + secondsInput.valueAsNumber;
-  if (duration < 1) {
+  if (!validDuration(duration)) {
     settingsFeedback.textContent = '請設定至少 1 秒';
     settingsFeedback.classList.add('error');
     settingsFeedback.hidden = false;
@@ -257,10 +303,12 @@ function applyDuration(event) {
     return;
   }
 
-  settings.duration = duration;
+  const mode = durationMode.value;
+  settings.durations[mode] = duration;
   saveSettings();
-  if (phase === 'ready') renderTime(duration, 1);
-  settingsFeedback.textContent = phase === 'running' || phase === 'final' ? '下一輪套用' : '已套用';
+  if (phase === 'ready' && mode === timerMode) renderTime(duration, 1);
+  const active = mode === timerMode && ['running', 'final', 'paused'].includes(phase);
+  settingsFeedback.textContent = active ? '下次倒數套用' : '已套用';
   settingsFeedback.classList.remove('error');
   settingsFeedback.hidden = false;
 }
@@ -282,20 +330,44 @@ function makeRowButton(className, label, icon) {
   return button;
 }
 
-function renderRoster(focus) {
-  const previousScroll = rosterList.scrollTop;
-  const rows = settings.people.map((person, index) => {
+function renderLineup() {
+  const rows = settings.seats.map((id, index) => {
+    const person = settings.people.find((entry) => entry.id === id);
     const row = document.createElement('li');
-    row.className = 'roster-row';
-    row.dataset.id = person.id;
+    row.className = 'roster-row seat-slot';
+    row.dataset.seat = index;
+    if (person) {
+      row.dataset.id = person.id;
+      row.append(makeRowButton('drag-handle', `移動 ${person.name}，可使用方向鍵`, 'grip'));
+    } else {
+      row.classList.add('seat-empty');
+    }
 
-    const handle = makeRowButton('drag-handle', `排序：${person.name}，可使用方向鍵`, 'grip');
-    handle.disabled = settings.people.length < 2;
     const number = document.createElement('span');
     number.className = 'row-number';
     number.textContent = String(index + 1).padStart(2, '0');
-    number.setAttribute('aria-hidden', 'true');
-    row.append(handle, number);
+    const name = document.createElement('span');
+    name.className = 'row-name';
+    name.textContent = person?.name ?? '空位';
+    if (person) name.title = person.name;
+    row.append(number, name);
+    if (person) row.append(makeRowButton('seat-remove', `讓 ${person.name} 下場`, 'cross'));
+    return row;
+  });
+  lineupList.replaceChildren(...rows);
+  get('lineup-count').textContent = `${lineup().length} / ${seatCount}`;
+  return rows;
+}
+
+function renderRoster(focus) {
+  const previousScroll = rosterList.scrollTop;
+  const lineupRows = renderLineup();
+  const hasVacancy = settings.seats.includes(null);
+  const rows = settings.people.map((person) => {
+    const row = document.createElement('li');
+    row.className = 'roster-row';
+    row.dataset.id = person.id;
+    row.append(makeRowButton('drag-handle', `將 ${person.name} 拖到座位`, 'grip'));
 
     if (editingId === person.id) {
       const form = document.createElement('form');
@@ -322,7 +394,14 @@ function renderRoster(focus) {
       row.append(nameButton);
     }
 
-    row.append(makeRowButton('row-remove', `移除：${person.name}`, 'cross'));
+    const seated = settings.seats.includes(person.id);
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'row-icon seat-toggle';
+    toggle.textContent = seated ? '下場' : '上場';
+    toggle.setAttribute('aria-label', `讓 ${person.name} ${toggle.textContent}`);
+    toggle.disabled = !seated && !hasVacancy;
+    row.append(toggle, makeRowButton('row-remove', `刪除：${person.name}`, 'cross'));
     return row;
   });
   rosterList.replaceChildren(...rows);
@@ -334,9 +413,10 @@ function renderRoster(focus) {
   updateClockActions();
 
   if (focus) {
-    const index = settings.people.findIndex((person) => person.id === focus.id);
-    const target = rows[index]?.querySelector(focus.selector) ?? newName;
-    target.focus();
+    const row = (focus.lineup ? lineupRows : rows).find((entry) => entry.dataset.id === focus.id);
+    const target = row?.querySelector(focus.selector);
+    if (!target || target.disabled) { newName.focus(); return; }
+    target.focus({ preventScroll: true });
     if (target.matches('.row-edit input')) target.select();
   }
 }
@@ -355,7 +435,6 @@ function addPerson(event) {
   if (!name) return;
   const id = window.crypto.randomUUID?.() ?? `person-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   settings.people.push({ id, name });
-  if (phase !== 'ready' && currentId === null) currentId = id;
   newName.value = '';
   saveSettings();
   renderRoster();
@@ -364,8 +443,8 @@ function addPerson(event) {
   rosterAnnouncement.textContent = `已新增 ${name}`;
 }
 
-function editOrRemove(event) {
-  const button = event.target.closest('.row-name-button, .row-remove');
+function manageRoster(event) {
+  const button = event.target.closest('.row-name-button, .row-remove, .seat-remove, .seat-toggle');
   if (!button) return;
   const id = button.closest('.roster-row').dataset.id;
   if (button.matches('.row-name-button')) {
@@ -373,14 +452,23 @@ function editOrRemove(event) {
     renderRoster({ id, selector: '.row-edit input' });
     return;
   }
+  const seat = settings.seats.indexOf(id);
+  if (button.matches('.seat-remove, .seat-toggle')) {
+    if (seat >= 0) unseat(id);
+    else assignSeat(id, settings.seats.indexOf(null), { id, selector: '.seat-toggle' });
+    return;
+  }
 
   const index = settings.people.findIndex((person) => person.id === id);
   const [removed] = settings.people.splice(index, 1);
-  if (currentId === id) currentId = (settings.people[index] ?? settings.people[0])?.id ?? null;
+  if (seat >= 0) {
+    settings.seats[seat] = null;
+    updateSeatedPlayer(seat);
+  }
   if (editingId === id) editingId = null;
   saveSettings();
   renderRoster({ id: (settings.people[index] ?? settings.people.at(-1))?.id, selector: '.row-remove' });
-  rosterAnnouncement.textContent = `已移除 ${removed.name}`;
+  rosterAnnouncement.textContent = `已刪除 ${removed.name}`;
 }
 
 function saveName(event) {
@@ -395,14 +483,32 @@ function saveName(event) {
   renderRoster({ id, selector: '.row-name-button' });
 }
 
-function reorder(id, index, focusHandle) {
-  const oldIndex = settings.people.findIndex((person) => person.id === id);
-  if (index < 0 || index >= settings.people.length || oldIndex === index) return;
-  const [person] = settings.people.splice(oldIndex, 1);
-  settings.people.splice(index, 0, person);
+function updateSeatedPlayer(previousSeat) {
+  if (currentId === null || settings.seats.includes(currentId)) return;
+  const ordered = [...settings.seats.slice(previousSeat), ...settings.seats.slice(0, previousSeat)];
+  currentId = ordered.find(Boolean) ?? null;
+}
+
+function assignSeat(id, index, focus) {
+  const person = settings.people.find((entry) => entry.id === id);
+  const oldIndex = settings.seats.indexOf(id);
+  if (!person || index < 0 || index >= seatCount || oldIndex === index) return;
+  const previousSeat = settings.seats.indexOf(currentId);
+  if (oldIndex >= 0) settings.seats[oldIndex] = settings.seats[index];
+  settings.seats[index] = id;
+  updateSeatedPlayer(previousSeat);
   saveSettings();
-  renderRoster(focusHandle ? { id, selector: '.drag-handle' } : undefined);
+  renderRoster(focus);
   rosterAnnouncement.textContent = `${person.name} 已移至第 ${index + 1} 位`;
+}
+
+function unseat(id) {
+  const index = settings.seats.indexOf(id);
+  settings.seats[index] = null;
+  updateSeatedPlayer(index);
+  saveSettings();
+  renderRoster({ id, selector: '.seat-toggle' });
+  rosterAnnouncement.textContent = '已下場';
 }
 
 function rosterKeys(event) {
@@ -413,64 +519,67 @@ function rosterKeys(event) {
     return;
   }
 
-  if (!event.target.matches('.drag-handle') || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+  const row = event.target.closest('.seat-slot');
+  if (!row || !event.target.matches('.drag-handle') || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
   event.preventDefault();
-  const id = event.target.closest('.roster-row').dataset.id;
-  const index = settings.people.findIndex((person) => person.id === id);
-  reorder(id, index + (event.key === 'ArrowUp' ? -1 : 1), true);
+  const id = row.dataset.id;
+  const index = Number(row.dataset.seat) + (event.key === 'ArrowUp' ? -1 : 1);
+  assignSeat(id, index, { id, selector: '.drag-handle', lineup: true });
 }
 
 function beginDrag(event) {
   const handle = event.target.closest('.drag-handle');
   if (!handle || handle.disabled || drag || !event.isPrimary || event.button !== 0) return;
   const row = handle.closest('.roster-row');
-  drag = { handle, row, pointer: event.pointerId, start: event.clientY, y: event.clientY, targetIndex: -1, frame: 0 };
+  drag = { handle, row, pointer: event.pointerId, startX: event.clientX, startY: event.clientY, frame: 0 };
   handle.setPointerCapture(event.pointerId);
 }
 
 function dragFrame() {
   if (!drag) return;
-  const bounds = rosterList.getBoundingClientRect();
-  const edge = 28;
-  if (drag.y < bounds.top + edge) rosterList.scrollTop -= 7;
-  if (drag.y > bounds.bottom - edge) rosterList.scrollTop += 7;
-
-  const rows = Array.from(rosterList.children).filter((row) => row !== drag.row);
-  const targetIndex = rows.findIndex((row) => {
-    const rect = row.getBoundingClientRect();
-    return drag.y < rect.top + rect.height / 2;
-  });
-  const index = targetIndex < 0 ? rows.length : targetIndex;
-  if (drag.targetIndex !== index) {
-    drag.marker?.classList.remove('drop-before', 'drop-after');
-    drag.targetIndex = index;
-    drag.marker = rows[index] ?? rows.at(-1);
-    drag.marker.classList.add(index === rows.length ? 'drop-after' : 'drop-before');
+  const edge = 45;
+  if (drag.y < edge) window.scrollBy(0, -8);
+  if (drag.y > window.innerHeight - edge) window.scrollBy(0, 8);
+  const marker = document.elementFromPoint(drag.x, drag.y)?.closest('.seat-slot');
+  if (marker !== drag.marker) {
+    drag.marker?.classList.remove('drop-target');
+    drag.marker = marker;
+    marker?.classList.add('drop-target');
   }
+  const left = Math.min(drag.x + 12, window.innerWidth - drag.ghost.offsetWidth - 8);
+  drag.ghost.style.transform = `translate(${left}px, ${Math.max(8, drag.y - 36)}px)`;
   drag.frame = requestAnimationFrame(dragFrame);
 }
 
 function moveDrag(event) {
   if (drag?.pointer !== event.pointerId) return;
+  drag.x = event.clientX;
   drag.y = event.clientY;
-  if (drag.frame || Math.abs(drag.y - drag.start) < 5) return;
+  if (drag.frame || Math.hypot(drag.x - drag.startX, drag.y - drag.startY) < 6) return;
+  drag.ghost = document.createElement('div');
+  drag.ghost.className = 'drag-ghost';
+  drag.ghost.textContent = settings.people.find((person) => person.id === drag.row.dataset.id).name;
+  drag.ghost.setAttribute('aria-hidden', 'true');
+  document.body.append(drag.ghost);
   drag.row.classList.add('dragging');
-  rosterList.classList.add('is-dragging');
+  roster.classList.add('is-dragging');
   dragFrame();
 }
 
 function endDrag(event) {
   if (drag?.pointer !== event.pointerId) return;
-  const { handle, row, targetIndex, marker, frame, pointer } = drag;
+  const { handle, row, marker, frame, pointer, ghost } = drag;
   drag = null;
   cancelAnimationFrame(frame);
-  marker?.classList.remove('drop-before', 'drop-after');
+  marker?.classList.remove('drop-target');
+  ghost?.remove();
   row.classList.remove('dragging');
-  rosterList.classList.remove('is-dragging');
+  roster.classList.remove('is-dragging');
   if (handle.hasPointerCapture(pointer)) handle.releasePointerCapture(pointer);
-  if (event.type === 'pointerup' && targetIndex >= 0) {
-    // Reorder after the browser delivers the handle's click.
-    setTimeout(() => reorder(row.dataset.id, targetIndex, false), 0);
+  if (event.type === 'pointerup' && frame) {
+    const target = document.elementFromPoint(event.clientX, event.clientY)?.closest('.seat-slot');
+    // Wait for the browser to finish the handle's click before replacing the rows.
+    if (target) setTimeout(() => assignSeat(row.dataset.id, Number(target.dataset.seat)), 0);
   }
 }
 
@@ -515,17 +624,22 @@ document.addEventListener('visibilitychange', () => {
 });
 
 advanceButton.addEventListener('click', advance);
+pauseButton.addEventListener('click', togglePause);
+for (const button of document.querySelectorAll('[data-timer]')) {
+  button.addEventListener('click', () => startCountdown(button.dataset.timer));
+}
 durationForm.addEventListener('submit', applyDuration);
 durationForm.addEventListener('input', () => { settingsFeedback.hidden = true; });
+durationMode.addEventListener('change', loadDurationInputs);
 addForm.addEventListener('submit', addPerson);
 newName.addEventListener('input', () => newName.setCustomValidity(''));
-rosterList.addEventListener('click', editOrRemove);
+roster.addEventListener('click', manageRoster);
 rosterList.addEventListener('submit', saveName);
-rosterList.addEventListener('keydown', rosterKeys);
-rosterList.addEventListener('pointerdown', beginDrag);
-rosterList.addEventListener('pointermove', moveDrag);
+roster.addEventListener('keydown', rosterKeys);
+roster.addEventListener('pointerdown', beginDrag);
+roster.addEventListener('pointermove', moveDrag);
 for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-  rosterList.addEventListener(event, endDrag);
+  roster.addEventListener(event, endDrag);
 }
 soundButton.addEventListener('click', () => {
   settings.sound = !settings.sound;
@@ -542,8 +656,7 @@ stopAlarmButton.addEventListener('click', stopAlarm);
 document.addEventListener('fullscreenchange', updateFullscreenButton);
 fullscreenButton.addEventListener('click', toggleFullscreen);
 
-minutesInput.value = Math.floor(settings.duration / 60);
-secondsInput.value = settings.duration % 60;
+loadDurationInputs();
 updateSoundButton();
-renderTime(settings.duration, 1);
+renderTime(settings.durations.turn, 1);
 renderRoster();
