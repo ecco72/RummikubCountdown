@@ -89,11 +89,13 @@ function lineup() {
 }
 
 function updateCurrentPerson() {
+  const isTurn = timerMode === 'turn';
   const players = lineup();
   const index = Math.max(0, players.indexOf(currentId));
-  const person = settings.people.find(({ id }) => id === players[index]);
-  get('performer').hidden = !person && timerMode === 'turn';
-  get('performer-label').textContent = timerMode === 'turn' ? '目前玩家' : `${timerNames[timerMode]}倒數`;
+  const person = isTurn ? settings.people.find(({ id }) => id === players[index]) : undefined;
+  clock.classList.toggle('is-auxiliary', !isTurn);
+  get('performer').hidden = isTurn && !person;
+  get('performer-label').textContent = isTurn ? '目前玩家' : timerNames[timerMode];
   get('performer-name').hidden = !person;
   get('performer-name').textContent = person?.name ?? '';
   get('position').textContent = person ? `第 ${index + 1} / ${players.length} 位` : '';
