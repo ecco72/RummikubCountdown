@@ -4,8 +4,6 @@ const get = (id) => document.getElementById(id);
 
 const clock = document.querySelector('.clock-card');
 const advanceButton = get('advance');
-const advanceIcon = advanceButton.querySelector('.icon');
-const advanceLabel = advanceButton.querySelector('span');
 const readout = get('readout');
 const minutesDisplay = get('minutes-display');
 const secondsDisplay = get('seconds-display');
@@ -20,6 +18,7 @@ const addForm = get('add-form');
 const newName = get('new-name');
 const soundButton = get('sound');
 const fullscreenButton = get('fullscreen');
+const stopAlarmButton = get('stop-alarm');
 
 const settings = loadSettings();
 let currentId = null;
@@ -29,6 +28,8 @@ let deadline = 0;
 let timerInterval;
 let displayedSeconds;
 let audioContext;
+let alarmBuffer;
+let alarmSource;
 let editingId = null;
 let drag = null;
 
@@ -87,12 +88,17 @@ function updateCurrentPerson() {
   }
 }
 
+function inPresentation() {
+  return Boolean(document.fullscreenElement) || document.documentElement.classList.contains('presentation');
+}
+
 function updateClockActions() {
   const ready = phase === 'ready';
   const hasPeople = settings.people.length > 0;
-  advanceIcon.className = `icon icon-${ready || !hasPeople ? 'play' : 'next'}`;
-  advanceLabel.textContent = ready ? '開始計時' : hasPeople ? '下一位' : '重新計時';
-  get('tap-hint').textContent = ready ? '點一下畫面即可開始' : hasPeople ? '點一下畫面切換下一位' : '點一下畫面重新計時';
+  const action = ready ? '開始計時' : hasPeople ? '重置並切換下一位' : '重新計時';
+  advanceButton.setAttribute('aria-label', action);
+  const hint = ready ? '開始' : hasPeople ? '換下一位' : '重新計時';
+  get('tap-hint').textContent = `點${inPresentation() ? '畫面' : '倒數區'}${hint}`;
 }
 
 function setPhase(nextPhase) {
@@ -136,13 +142,15 @@ function tick() {
   if (seconds === 0) {
     clearInterval(timerInterval);
     setPhase('finished');
+    startAlarm();
   } else if (seconds <= 3) {
     setPhase('final');
+    if (seconds !== previousSeconds) chime();
   }
-  if (seconds <= 3 && seconds !== previousSeconds) chime(seconds);
 }
 
 function advance() {
+  stopAlarm();
   prepareAudio();
   const nextIndex = phase === 'ready' ? 0 : (currentIndex() + 1) % Math.max(1, settings.people.length);
   currentId = settings.people[nextIndex]?.id ?? null;
@@ -168,19 +176,55 @@ function prepareAudio() {
   }
 }
 
-function chime(seconds) {
+function chime() {
   if (!settings.sound || !audioContext) return;
   const start = audioContext.currentTime;
-  const length = seconds === 0 ? .42 : .14;
   const oscillator = audioContext.createOscillator();
   const volume = audioContext.createGain();
-  oscillator.frequency.value = seconds === 0 ? 1047 : 698;
+  oscillator.frequency.value = 880;
   volume.gain.setValueAtTime(.001, start);
-  volume.gain.exponentialRampToValueAtTime(.19, start + .018);
-  volume.gain.exponentialRampToValueAtTime(.001, start + length);
+  volume.gain.linearRampToValueAtTime(.55, start + .012);
+  volume.gain.setValueAtTime(.55, start + .115);
+  volume.gain.exponentialRampToValueAtTime(.001, start + .19);
   oscillator.connect(volume).connect(audioContext.destination);
   oscillator.start(start);
-  oscillator.stop(start + length);
+  oscillator.stop(start + .19);
+}
+
+function createAlarmBuffer(context) {
+  const sampleRate = context.sampleRate;
+  const buffer = context.createBuffer(1, sampleRate, sampleRate);
+  const samples = buffer.getChannelData(0);
+  // Two tones with short fades to avoid clicks at each edge.
+  for (const [start, length, frequency] of [[0, .17, 1047], [.25, .24, 880]]) {
+    const offset = Math.round(start * sampleRate);
+    const count = Math.round(length * sampleRate);
+    for (let i = 0; i < count; i++) {
+      const time = i / sampleRate;
+      const envelope = Math.min(1, time / .012, (length - time) / .045);
+      samples[offset + i] = .55 * envelope * Math.sin(2 * Math.PI * frequency * time);
+    }
+  }
+  return buffer;
+}
+
+function startAlarm() {
+  if (!settings.sound || !audioContext || alarmSource) return;
+  alarmBuffer ??= createAlarmBuffer(audioContext);
+  alarmSource = audioContext.createBufferSource();
+  alarmSource.buffer = alarmBuffer;
+  alarmSource.loop = true;
+  alarmSource.connect(audioContext.destination);
+  alarmSource.start();
+  stopAlarmButton.hidden = false;
+}
+
+function stopAlarm() {
+  if (!alarmSource) return;
+  alarmSource.stop();
+  alarmSource.disconnect();
+  alarmSource = undefined;
+  stopAlarmButton.hidden = true;
 }
 
 function updateSoundButton() {
@@ -417,11 +461,12 @@ function endDrag(event) {
 }
 
 function updateFullscreenButton() {
-  const active = Boolean(document.fullscreenElement) || document.documentElement.classList.contains('presentation');
+  const active = inPresentation();
   const label = active ? '離開全螢幕' : '全螢幕';
   fullscreenButton.setAttribute('aria-pressed', String(active));
   fullscreenButton.setAttribute('aria-label', label);
   get('fullscreen-label').textContent = label;
+  updateClockActions();
 }
 
 async function toggleFullscreen() {
@@ -441,14 +486,13 @@ async function toggleFullscreen() {
   updateFullscreenButton();
 }
 
-const controls = 'button, input, label, form, a, select, textarea, [contenteditable]';
 document.addEventListener('click', (event) => {
-  if (event.target.closest(controls)) return;
+  if (!inPresentation() || event.target.closest('button')) return;
   advance();
 });
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && document.documentElement.classList.contains('presentation')) toggleFullscreen();
-  if (event.code !== 'Space' || event.repeat || event.defaultPrevented || event.target.closest(controls)) return;
+  if (!inPresentation() || event.code !== 'Space' || event.repeat || event.defaultPrevented || event.target.closest('button')) return;
   event.preventDefault();
   advance();
 });
@@ -471,13 +515,18 @@ for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
 }
 soundButton.addEventListener('click', () => {
   settings.sound = !settings.sound;
-  prepareAudio();
+  if (settings.sound) {
+    prepareAudio();
+    if (phase === 'finished') startAlarm();
+  } else {
+    stopAlarm();
+  }
   updateSoundButton();
   saveSettings();
 });
+stopAlarmButton.addEventListener('click', stopAlarm);
 document.addEventListener('fullscreenchange', updateFullscreenButton);
 fullscreenButton.addEventListener('click', toggleFullscreen);
-get('presentation-exit').addEventListener('click', toggleFullscreen);
 
 minutesInput.value = Math.floor(settings.duration / 60);
 secondsInput.value = settings.duration % 60;
