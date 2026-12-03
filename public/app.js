@@ -1,6 +1,6 @@
 const storageKey = 'relay-countdown-settings-v1';
 const maxDuration = 999 * 60 + 59;
-const repeatGuardMs = 750;
+const tapFeedbackMs = 750;
 const seatCount = 4;
 const timerNames = { turn: '回合', take: '拿牌', sort: '理牌' };
 const get = (id) => document.getElementById(id);
@@ -32,7 +32,6 @@ let currentId = null;
 let turnStarted = false;
 let phase = 'ready';
 let timerMode = 'turn';
-let lastAdvanceAt = -Infinity;
 let feedbackTimeout;
 let roundDuration = settings.durations.turn * 1000;
 let deadline = 0;
@@ -170,10 +169,6 @@ function tick() {
 }
 
 function advance() {
-  const now = performance.now();
-  if (now - lastAdvanceAt < repeatGuardMs) return;
-  lastAdvanceAt = now;
-
   const players = lineup();
   const firstRound = !turnStarted;
   const previousId = currentId;
@@ -201,7 +196,7 @@ function startCountdown(mode, feedback = '已開始') {
   get('round-feedback').textContent = feedback;
   clock.classList.add('is-confirmed');
   clearTimeout(feedbackTimeout);
-  feedbackTimeout = setTimeout(() => clock.classList.remove('is-confirmed'), repeatGuardMs);
+  feedbackTimeout = setTimeout(() => clock.classList.remove('is-confirmed'), tapFeedbackMs);
 }
 
 function togglePause() {
