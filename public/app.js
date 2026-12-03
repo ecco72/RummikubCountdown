@@ -1,5 +1,6 @@
 const storageKey = 'relay-countdown-settings-v1';
 const maxDuration = 999 * 60 + 59;
+const repeatGuardMs = 750;
 const get = (id) => document.getElementById(id);
 
 const clock = document.querySelector('.clock-card');
@@ -23,6 +24,8 @@ const stopAlarmButton = get('stop-alarm');
 const settings = loadSettings();
 let currentId = null;
 let phase = 'ready';
+let lastAdvanceAt = -Infinity;
+let feedbackTimeout;
 let roundDuration = settings.duration * 1000;
 let deadline = 0;
 let timerInterval;
@@ -150,9 +153,15 @@ function tick() {
 }
 
 function advance() {
+  const now = performance.now();
+  if (now - lastAdvanceAt < repeatGuardMs) return;
+  lastAdvanceAt = now;
+
   stopAlarm();
   prepareAudio();
-  const nextIndex = phase === 'ready' ? 0 : (currentIndex() + 1) % Math.max(1, settings.people.length);
+  const firstRound = phase === 'ready';
+  const previousId = currentId;
+  const nextIndex = firstRound ? 0 : (currentIndex() + 1) % Math.max(1, settings.people.length);
   currentId = settings.people[nextIndex]?.id ?? null;
   clearInterval(timerInterval);
   settingsFeedback.hidden = true;
@@ -163,6 +172,11 @@ function advance() {
   displayedSeconds = undefined;
   tick();
   timerInterval = setInterval(tick, 40);
+
+  get('round-feedback').textContent = firstRound ? '已開始' : currentId !== previousId ? '已切換' : '已重置';
+  clock.classList.add('is-confirmed');
+  clearTimeout(feedbackTimeout);
+  feedbackTimeout = setTimeout(() => clock.classList.remove('is-confirmed'), repeatGuardMs);
 }
 
 function prepareAudio() {
